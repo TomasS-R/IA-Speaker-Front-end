@@ -168,12 +168,14 @@ function ParticleSphere({ audioProcessor, isMicrophoneActive }: ParticleSpherePr
           count={particleCount}
           array={positions}
           itemSize={3}
+          args={[positions, 3]}
         />
         <bufferAttribute
           attach="attributes-color"
           count={particleCount}
           array={colors}
           itemSize={3}
+          args={[colors, 3]}
         />
       </bufferGeometry>
       <pointsMaterial
@@ -193,6 +195,14 @@ interface TranscriptionData {
   partialTranscript: string;
 }
 
+interface ChatMessage {
+  user: string;
+  ai: string;
+  timestamp: number;
+}
+
+type SessionStatus = 'inactive' | 'active' | 'paused' | 'finalized';
+
 export function AudioVisualizer() {
   const [audioProcessor, setAudioProcessor] = useState<AudioProcessor | null>(null);
   const [isInitialized, setIsInitialized] = useState(false);
@@ -203,15 +213,180 @@ export function AudioVisualizer() {
   });
   const [showModal, setShowModal] = useState(false);
   const [isMicrophoneActive, setIsMicrophoneActive] = useState(false);
-  const [isProcessing, setIsProcessing] = useState(false); // Estado de bloqueo durante operaciones async
+  const [isProcessing, setIsProcessing] = useState(false);
+  
+  // Session management states
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [sessionStatus, setSessionStatus] = useState<SessionStatus>('inactive');
+  
+  // Chat states
+  const [showChat, setShowChat] = useState(false);
+  const [chatInput, setChatInput] = useState('');
+  const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
+  const [isChatLoading, setIsChatLoading] = useState(false);
+  
   const wsRef = useRef<WebSocket | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const audioStreamRef = useRef<MediaStream | null>(null);
-  const retryCountRef = useRef(0); // Contador de reintentos
-  const maxRetries = 3; // Máximo de reintentos automáticos
-  const isMicActiveRef = useRef(false); // Ref para estado del micrófono accesible en closures
+  const retryCountRef = useRef(0);
+  const maxRetries = 3;
+  const isMicActiveRef = useRef(false);
+  
+  const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080';
+
+  // Session management functions
+  const pauseSession = async () => {
+    if (!sessionId) return;
+    
+    try {
+      setIsProcessing(true);
+      const response = await fetch(`${API_BASE_URL}/api/v1/session/pause`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId })
+      });
+      
+      if (response.ok) {
+        const data = await response.json();
+        setSessionStatus('paused');
+        console.log('[SESSION] Sesión pausada exitosamente:', data);
+      } else {
+        const errorData = await response.json();
+        setError(`Error al pausar sesión: ${errorData.error}`);
+      }
+    } catch (err) {
+      console.error('[SESSION] Error al pausar:', err);
+      setError('Error de conexión al pausar sesión');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const resumeSession = async () => {
+    if (!sessionId) return;
+    
+    try {
+      setIsProcessing(true);
+      const response = await fetch(`${API_BASE_URL}/api/v1/session/resume`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId })
+      });
+      
+      if (response.ok) {
+        const data = await response.json();
+        setSessionStatus('active');
+        console.log('[SESSION] Sesión reanudada exitosamente:', data);
+      } else {
+        const errorData = await response.json();
+        setError(`Error al reanudar sesión: ${errorData.error}`);
+      }
+    } catch (err) {
+      console.error('[SESSION] Error al reanudar:', err);
+      setError('Error de conexión al reanudar sesión');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const finalizeSession = async () => {
+    if (!sessionId) {
+      console.error('[SESSION] No hay sessionId para finalizar');
+      return;
+    }
+    
+    try {
+      setIsProcessing(true);
+      console.log('[SESSION] Finalizando sesión:', sessionId);
+      
+      const response = await fetch(`${API_BASE_URL}/api/v1/session/finalize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId })
+      });
+      
+      console.log('[SESSION] Respuesta de finalización - Status:', response.status);
+      const data = await response.json();
+      console.log('[SESSION] Datos de respuesta:', data);
+      
+      if (response.ok) {
+        // Limpiar COMPLETAMENTE el estado local
+        setSessionStatus('inactive');  // Cambiar a inactive en lugar de finalized
+        setSessionId(null);
+        setTranscription({ finalTranscripts: [], partialTranscript: '' });
+        setChatHistory([]);
+        setError(null);
+        
+        console.log('[SESSION] Estado local limpiado completamente');
+        
+        // Show success message with duration if available
+        const duration = data.statistics?.duration || 'N/A';
+        alert(`Sesión finalizada exitosamente\nDuración: ${duration}\n\nPuedes iniciar una nueva sesión ahora.`);
+      } else {
+        console.error('[SESSION] Error en respuesta:', data);
+        setError(`Error al finalizar sesión: ${data.error || data.message}`);
+      }
+    } catch (err) {
+      console.error('[SESSION] Error al finalizar:', err);
+      setError('Error de conexión al finalizar sesión');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  // Chat functionality
+  const handleChatSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    
+    if (!chatInput.trim() || !sessionId || isChatLoading) return;
+    
+    const userMessage = chatInput.trim();
+    setChatInput('');
+    setIsChatLoading(true);
+    
+    try {
+      console.log('[CHAT] Enviando solicitud a:', `${API_BASE_URL}/api/v1/chat`);
+      console.log('[CHAT] Datos de solicitud:', { sessionId, question: userMessage });
+
+      const response = await fetch(`${API_BASE_URL}/api/v1/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId,
+          question: userMessage
+        })
+      });
+      
+      console.log('[CHAT] Respuesta recibida. Estado:', response.status);
+
+      const data = await response.json();
+      console.log('[CHAT] Datos completos recibidos:', data);
+
+      if (response.ok) {
+        // ONLY use 'response', removed fallback to 'answer'
+        if (data.response === undefined) {
+          console.error('[CHAT] Error: Respuesta es undefined');
+          setError('No se pudo obtener una respuesta de la IA');
+        } else {
+          setChatHistory(prev => [...prev, {
+            user: userMessage,
+            ai: data.response,  // ONLY use 'response'
+            timestamp: Date.now()
+          }]);
+          console.log('[CHAT] Respuesta final:', data.response);
+        }
+      } else {
+        setError(`Error en chat: ${data.error || 'Error desconocido'}`);
+      }
+    } catch (err) {
+      console.error('[CHAT] Error completo:', err);
+      setError('Error de conexión en chat');
+    } finally {
+      setIsChatLoading(false);
+    }
+  };
 
   const handleStart = async () => {
     try {
@@ -260,8 +435,15 @@ export function AudioVisualizer() {
       }
       isMicActiveRef.current = false;
       setIsMicrophoneActive(false);
-      setIsProcessing(false);
-      retryCountRef.current = 0; // Reset retry counter
+      retryCountRef.current = 0;
+      
+      // Pause session when microphone is stopped
+      if (sessionId && sessionStatus === 'active') {
+        pauseSession();
+      } else {
+        setIsProcessing(false);
+      }
+      
       // Don't clear transcription - preserve it for user review
       // Only clear the partial transcript (in-progress text)
       setTranscription(prev => ({
@@ -384,7 +566,13 @@ export function AudioVisualizer() {
               fullData: data
             });
             
-            if (data.type === 'partial_transcription') {
+            // CRITICAL: Handle session_created message from backend
+            if (data.type === 'session_created' || data.type === 'session_resumed') {
+              console.log('[SESSION] Sesión recibida del backend:', data.sessionId);
+              setSessionId(data.sessionId);
+              setSessionStatus('active');
+              console.log('[SESSION] Estado actualizado - sessionId:', data.sessionId, 'status: active');
+            } else if (data.type === 'partial_transcription') {
               console.log('[TRANSCRIPTION] Actualizando transcripción parcial:', data.text);
               setTranscription(prev => {
                 const newState = {
@@ -552,65 +740,178 @@ export function AudioVisualizer() {
           </Canvas>
 
           {/* Control Buttons */}
-          <div className="absolute bottom-8 left-1/2 -translate-x-1/2 z-10 flex gap-4">
+          <div className="absolute bottom-8 left-1/2 -translate-x-1/2 z-10 flex gap-3">
+            {/* Microphone toggle button */}
             <button
               onClick={handleMicrophoneToggle}
-              disabled={isProcessing}
-              className={`backdrop-blur-sm px-8 py-3 rounded-lg border font-medium transition-all duration-300 shadow-lg ${
-                isProcessing
-                  ? 'bg-muted/90 text-muted-foreground border-muted/50 cursor-wait opacity-70'
+              disabled={isProcessing || sessionStatus === 'finalized'}
+              className={`backdrop-blur-sm px-6 py-3 rounded-lg border font-medium transition-all duration-300 shadow-lg ${
+                isProcessing || sessionStatus === 'finalized'
+                  ? 'bg-muted/90 text-muted-foreground border-muted/50 cursor-not-allowed opacity-70'
                   : isMicrophoneActive
-                  ? 'bg-destructive/90 hover:bg-destructive text-destructive-foreground border-destructive/50 cursor-pointer'
+                  ? 'bg-amber-500/90 hover:bg-amber-500 text-white border-amber-500/50 cursor-pointer'
                   : 'bg-primary/90 hover:bg-primary text-primary-foreground border-primary/50 cursor-pointer'
               }`}
             >
               <span className="flex items-center gap-2">
                 {isProcessing ? (
-                  <svg 
-                    className="w-5 h-5 animate-spin" 
-                    fill="none" 
-                    stroke="currentColor" 
-                    viewBox="0 0 24 24"
-                  >
-                    <path 
-                      strokeLinecap="round" 
-                      strokeLinejoin="round" 
-                      strokeWidth={2} 
-                      d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" 
-                    />
+                  <svg className="w-5 h-5 animate-spin" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
                   </svg>
                 ) : (
-                  <svg 
-                    className="w-5 h-5" 
-                    fill="none" 
-                    stroke="currentColor" 
-                    viewBox="0 0 24 24"
-                  >
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     {isMicrophoneActive ? (
-                    <path 
-                      strokeLinecap="round" 
-                      strokeLinejoin="round" 
-                      strokeWidth={2} 
-                      d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z M9 10a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1v-4z" 
-                    />
-                  ) : (
-                    <path 
-                      strokeLinecap="round" 
-                      strokeLinejoin="round" 
-                      strokeWidth={2} 
-                      d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" 
-                    />
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 9v6m4-6v6m7-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                    ) : (
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
                     )}
                   </svg>
                 )}
-                {isProcessing 
-                  ? 'Conectando...' 
-                  : isMicrophoneActive 
-                  ? 'Detener Micrófono' 
-                  : 'Iniciar Micrófono'}
+                {isProcessing ? 'Conectando...' : isMicrophoneActive ? 'Pausar' : 'Iniciar'}
               </span>
             </button>
+
+            {/* Session resume button (only when paused) */}
+            {sessionStatus === 'paused' && !isMicrophoneActive && (
+              <button
+                onClick={resumeSession}
+                disabled={isProcessing}
+                className="backdrop-blur-sm px-6 py-3 rounded-lg border font-medium transition-all duration-300 shadow-lg bg-green-500/90 hover:bg-green-500 text-white border-green-500/50"
+              >
+                <span className="flex items-center gap-2">
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                  Reanudar
+                </span>
+              </button>
+            )}
+
+            {/* Finalize session button - Only show when there are transcriptions AND session is not inactive */}
+            {sessionId && sessionStatus !== 'inactive' && sessionStatus !== 'finalized' && transcription.finalTranscripts.length > 0 && (
+              <button
+                onClick={finalizeSession}
+                disabled={isProcessing || isMicrophoneActive}
+                className="backdrop-blur-sm px-6 py-3 rounded-lg border font-medium transition-all duration-300 shadow-lg bg-destructive/90 hover:bg-destructive text-destructive-foreground border-destructive/50 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <span className="flex items-center gap-2">
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 10a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1v-4z" />
+                  </svg>
+                  Finalizar Sesión
+                </span>
+              </button>
+            )}
+
+            {/* Chat toggle button - Only show when session is active or paused */}
+            {sessionId && (sessionStatus === 'active' || sessionStatus === 'paused') && (
+              <button
+                onClick={() => setShowChat(!showChat)}
+                disabled={isProcessing}
+                className={`backdrop-blur-sm px-6 py-3 rounded-lg border font-medium transition-all duration-300 shadow-lg ${
+                  showChat
+                    ? 'bg-cyan-500/90 hover:bg-cyan-500 text-white border-cyan-500/50'
+                    : 'bg-card/90 hover:bg-card text-foreground border-border'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
+                  </svg>
+                  Chat
+                  {chatHistory.length > 0 && (
+                    <span className="ml-1 px-2 py-0.5 text-xs rounded-full bg-white/20">
+                      {chatHistory.length}
+                    </span>
+                  )}
+                </span>
+              </button>
+            )}
           </div>
+
+          {/* Chat Panel */}
+          {showChat && sessionId && (
+            <div className="absolute bottom-24 right-8 z-20 w-96 max-h-[32rem] bg-card/95 backdrop-blur-md rounded-lg border border-border shadow-2xl flex flex-col">
+              <div className="p-4 border-b border-border flex items-center justify-between">
+                <h3 className="font-semibold text-foreground flex items-center gap-2">
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
+                  </svg>
+                  Chat con IA
+                </h3>
+                <button
+                  onClick={() => setShowChat(false)}
+                  className="text-muted-foreground hover:text-foreground transition-colors"
+                >
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                  </svg>
+                </button>
+              </div>
+              
+              <div className="flex-1 overflow-y-auto p-4 space-y-4 max-h-80">
+                {chatHistory.length === 0 ? (
+                  <p className="text-muted-foreground text-sm text-center py-8">
+                    Hazle preguntas a la IA sobre la transcripción
+                  </p>
+                ) : (
+                  chatHistory.map((msg, idx) => (
+                    <div key={idx} className="space-y-3">
+                      {/* Mensaje del usuario */}
+                      <div className="flex justify-end">
+                        <div className="bg-primary text-primary-foreground rounded-lg px-4 py-2 max-w-[75%] shadow-sm">
+                          <p className="text-xs font-medium mb-1 opacity-70">Tú</p>
+                          <p className="text-sm leading-relaxed">{msg.user}</p>
+                        </div>
+                      </div>
+                      {/* Mensaje de la IA */}
+                      <div className="flex justify-start">
+                        <div className="bg-card border border-border rounded-lg px-4 py-2 max-w-[75%] shadow-sm">
+                          <p className="text-xs font-medium mb-1 text-cyan-500">IA</p>
+                          <p className="text-sm text-foreground leading-relaxed">{msg.ai}</p>
+                        </div>
+                      </div>
+                    </div>
+                  ))
+                )}
+                {isChatLoading && (
+                  <div className="flex justify-start">
+                    <div className="bg-card border border-border rounded-lg px-4 py-3 shadow-sm">
+                      <div className="flex gap-1.5">
+                        <div className="w-2 h-2 bg-cyan-500 rounded-full animate-bounce"></div>
+                        <div className="w-2 h-2 bg-cyan-500 rounded-full animate-bounce" style={{ animationDelay: '0.15s' }}></div>
+                        <div className="w-2 h-2 bg-cyan-500 rounded-full animate-bounce" style={{ animationDelay: '0.3s' }}></div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <form onSubmit={handleChatSubmit} className="p-4 border-t border-border">
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={chatInput}
+                    onChange={(e) => setChatInput(e.target.value)}
+                    placeholder="Escribe tu pregunta..."
+                    disabled={isChatLoading}
+                    className="flex-1 px-3 py-2 bg-background border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary disabled:opacity-50"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!chatInput.trim() || isChatLoading}
+                    className="px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:opacity-90 transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
+                    </svg>
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
 
           {/* Live Partial Transcription Display */}
           {(isMicrophoneActive || transcription.finalTranscripts.length > 0 || transcription.partialTranscript) && (
